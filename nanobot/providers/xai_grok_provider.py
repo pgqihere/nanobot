@@ -17,6 +17,7 @@ from nanobot.providers.base import (
     LLMProvider,
     LLMResponse,
     LLMUsage,
+    ProviderCallContext,
     ToolCallRequest,
 )
 from nanobot.providers.oauth_catalog_cache import (
@@ -68,6 +69,8 @@ class XAIGrokProvider(LLMProvider):
     # An incomplete hosted-tool stream can already have emitted answer text. Let the
     # provider close that stream segment before its one bounded recovery attempt.
     supports_stream_recover_callback = True
+    # The call context carries the chat's session id, used as a stable conversation id.
+    _chat_accepts_provider_context = True
 
     def __init__(
         self,
@@ -82,6 +85,8 @@ class XAIGrokProvider(LLMProvider):
         self.proxy = proxy or None
         self._extra_body = dict(extra_body or {})
         self._responses = ResponsesBackend()
+        # Used when a call has no session id, so calls still share one routing key.
+        self._fallback_conversation_id = str(uuid.uuid4())
 
     async def aclose(self) -> None:
         await self._responses.aclose()
@@ -112,8 +117,13 @@ class XAIGrokProvider(LLMProvider):
         on_thinking_delta: Callable[[str], Awaitable[None]] | None = None,
         on_tool_call_delta: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         on_stream_recover: Callable[[], Awaitable[None]] | None = None,
+        provider_context: ProviderCallContext | None = None,
     ) -> LLMResponse:
         wire_model = _strip_model_prefix(model or self.default_model)
+        session_id = provider_context.session_id if provider_context is not None else None
+        conversation_id = (
+            _conversation_id(session_id) if session_id else self._fallback_conversation_id
+        )
         prepared = self._responses.prepare(
             messages, provider=f"xai_grok:{DEFAULT_XAI_GROK_URL.rstrip('/')}",
             model=wire_model, tools=tools, tool_choice=tool_choice,
@@ -168,7 +178,7 @@ class XAIGrokProvider(LLMProvider):
                 if tools_are_explicit and not isinstance(configured_tools, list):
                     body["tools"] = configured_tools
 
-            headers = _build_headers(token.access, wire_model)
+            headers = _build_headers(token.access, wire_model, conversation_id)
             stage = "xai_request"
             auth_retried = False
             hosted_tool_retried = False
@@ -195,7 +205,7 @@ class XAIGrokProvider(LLMProvider):
                         proxy=self.proxy,
                         force_refresh=True,
                     )
-                    headers = _build_headers(token.access, wire_model)
+                    headers = _build_headers(token.access, wire_model, conversation_id)
                     stage = "xai_request_after_oauth_refresh"
                 except _XAIIncompleteHostedToolError as exc:
                     retry_usage = LLMUsage.combine(retry_usage, exc.usage)
@@ -211,7 +221,7 @@ class XAIGrokProvider(LLMProvider):
                     )
                     if on_stream_recover is not None:
                         await on_stream_recover()
-                    headers = _build_headers(token.access, wire_model)
+                    headers = _build_headers(token.access, wire_model, conversation_id)
 
             content, tool_calls, finish_reason, usage, reasoning_content = result
             usage = LLMUsage.combine(retry_usage, usage)
@@ -246,9 +256,11 @@ class XAIGrokProvider(LLMProvider):
         temperature: float = 0.7,
         reasoning_effort: str | None = None,
         tool_choice: str | dict[str, Any] | None = None,
+        provider_context: ProviderCallContext | None = None,
     ) -> LLMResponse:
         return await self._call_xai(
-            messages, tools, model, max_tokens, temperature, reasoning_effort, tool_choice
+            messages, tools, model, max_tokens, temperature, reasoning_effort, tool_choice,
+            provider_context=provider_context,
         )
 
     async def chat_stream(
@@ -264,6 +276,7 @@ class XAIGrokProvider(LLMProvider):
         on_thinking_delta: Callable[[str], Awaitable[None]] | None = None,
         on_tool_call_delta: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         on_stream_recover: Callable[[], Awaitable[None]] | None = None,
+        provider_context: ProviderCallContext | None = None,
     ) -> LLMResponse:
         return await self._call_xai(
             messages,
@@ -277,6 +290,7 @@ class XAIGrokProvider(LLMProvider):
             on_thinking_delta,
             on_tool_call_delta,
             on_stream_recover,
+            provider_context=provider_context,
         )
 
     def get_default_model(self) -> str:
@@ -296,8 +310,18 @@ def _build_reasoning_options(reasoning_effort: str | None) -> dict[str, str]:
     return options
 
 
-def _build_headers(token: str, model: str) -> dict[str, str]:
-    conversation_id = str(uuid.uuid4())
+_CONVERSATION_ID_NAMESPACE = uuid.UUID("6f1d2c4e-8b7a-4f3e-9c5d-2a1b0e9f8d7c")
+
+
+def _conversation_id(session_id: str) -> str:
+    """Derive a stable, non-reversible conversation id from a chat's session id."""
+    return str(uuid.uuid5(_CONVERSATION_ID_NAMESPACE, session_id))
+
+
+def _build_headers(token: str, model: str, conversation_id: str | None = None) -> dict[str, str]:
+    # xAI routes prompt-cache hits by x-grok-conv-id, so it must stay the same for
+    # every request of one chat. Only the request id is unique per request.
+    conversation_id = conversation_id or str(uuid.uuid4())
     return {
         "Authorization": f"Bearer {token}",
         "X-XAI-Token-Auth": "xai-grok-cli",
